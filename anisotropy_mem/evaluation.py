@@ -1,15 +1,19 @@
-"""Pure NumPy/SciPy statistical evaluation utilities (no scikit-learn required).
+"""Statistical evaluation utilities with explicit strict-FPR and upstream-compatible ROC rules.
 
-Provides:
-  - Exact ROC AUC (Mann-Whitney U via tie-aware rankdata)
-  - Exact ROC curve and TPR@FPR (matching sklearn.metrics.roc_curve)
-  - L2-regularized Logistic Regression calibration for (gamma_1, gamma_2) (Appendix A.3.2)
-    with leakage-free train/test split evaluation
-  - KDE and KL divergence computation (Figure 2 / Appendix A.3.1)
+Fixes Audit P0-01:
+  - Always distinguishes:
+      1. `strict` (`FPR <= target_fpr`): maximum TPR that strictly respects the false-positive bound,
+         reporting exact `fp`, `n_neg`, `actual_fpr`, and `threshold`.
+      2. `upstream` (`sklearn.metrics.roc_curve(..., drop_intermediate=True)` + `np.argmin(|fpr - target|)`):
+         exact reproduction of upstream `memorization-anisotropy/detect_eval.py`, also reporting
+         actual `fp`, `n_neg`, `actual_fpr`, and `threshold` so any FPR overshoot is transparent.
+  - Primary summary keys (`tpr_1fpr`, `tpr_3fpr`) use the strict FPR-bounded operating point,
+    while `upstream_tpr_1fpr`, `upstream_tpr_3fpr`, and `operating_points` are reported alongside.
 """
 
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
 from typing import Dict, Iterable, Optional, Tuple
 
 import numpy as np
@@ -17,8 +21,26 @@ from scipy.optimize import minimize
 from scipy.stats import entropy, gaussian_kde, rankdata
 
 
+@dataclass(frozen=True)
+class OperatingPoint:
+    """Detailed ROC operating point at a target FPR."""
+
+    target_fpr: float
+    rule: str  # "strict_le" or "upstream_argmin"
+    tpr: float
+    actual_fpr: float
+    fp: int
+    tp: int
+    n_neg: int
+    n_pos: int
+    threshold: float
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
 def roc_auc_score_np(labels: np.ndarray, scores: np.ndarray) -> float:
-    """Exact ROC AUC via rank-based Mann-Whitney U statistic (handles ties)."""
+    """Exact ROC AUC via rank-based Mann-Whitney U statistic (tie-aware)."""
     y = np.asarray(labels, dtype=np.int64)
     s = np.asarray(scores, dtype=np.float64)
     pos = y == 1
@@ -34,6 +56,7 @@ def roc_auc_score_np(labels: np.ndarray, scores: np.ndarray) -> float:
 def roc_curve_np(
     labels: np.ndarray,
     scores: np.ndarray,
+    drop_intermediate: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute (fpr, tpr, thresholds) matching sklearn.metrics.roc_curve conventions."""
     y = np.asarray(labels, dtype=np.int64)
@@ -47,62 +70,117 @@ def roc_curve_np(
 
     tps = np.cumsum(y_sorted)[threshold_idxs]
     fps = 1 + threshold_idxs - tps
+    thresholds = s_sorted[threshold_idxs]
 
-    n_pos = max(int(tps[-1]), 1)
-    n_neg = max(int(fps[-1]), 1)
-    tpr = np.r_[0.0, tps / n_pos]
-    fpr = np.r_[0.0, fps / n_neg]
-    thresholds = np.r_[np.inf, s_sorted[threshold_idxs]]
+    if drop_intermediate and len(fps) > 2:
+        # Matches sklearn.metrics._ranking.roc_curve intermediate point pruning
+        optimal_idxs = np.where(
+            np.r_[True, np.logical_or(np.diff(fps, 2), np.diff(tps, 2)), True]
+        )[0]
+        fps = fps[optimal_idxs]
+        tps = tps[optimal_idxs]
+        thresholds = thresholds[optimal_idxs]
+
+    n_pos = max(int(y.sum()), 1)
+    n_neg = max(int((y == 0).sum()), 1)
+
+    if len(tps) == 0 or fps[0] != 0 or tps[0] != 0:
+        tps = np.r_[0, tps]
+        fps = np.r_[0, fps]
+        thresholds = np.r_[np.inf, thresholds]
+
+    tpr = tps / n_pos
+    fpr = fps / n_neg
     return fpr, tpr, thresholds
+
+
+def evaluate_operating_point(
+    labels: np.ndarray,
+    scores: np.ndarray,
+    target_fpr: float,
+    rule: str = "strict_le",
+) -> OperatingPoint:
+    """Evaluate a single ROC operating point under either 'strict_le' or 'upstream_argmin'."""
+    y = np.asarray(labels, dtype=np.int64)
+    s = np.asarray(scores, dtype=np.float64)
+    n_pos = int((y == 1).sum())
+    n_neg = int((y == 0).sum())
+    if n_pos == 0 or n_neg == 0:
+        raise ValueError("Operating point evaluation requires both positive and negative samples.")
+
+    t = float(target_fpr)
+    if rule == "strict_le":
+        fpr, tpr, thresholds = roc_curve_np(y, s, drop_intermediate=False)
+        valid = np.where(fpr <= t + 1e-12)[0]
+        idx = int(valid[-1]) if len(valid) > 0 else 0
+    elif rule == "upstream_argmin":
+        # Exact reproduction of memorization-anisotropy/detect_eval.py:
+        # sklearn.metrics.roc_curve (drop_intermediate=True) + np.argmin(np.abs(fpr - target))
+        fpr, tpr, thresholds = roc_curve_np(y, s, drop_intermediate=True)
+        idx = int(np.argmin(np.abs(fpr - t)))
+    else:
+        raise ValueError(f"Unsupported ROC rule: {rule!r}. Expected 'strict_le' or 'upstream_argmin'.")
+
+    actual_fpr = float(fpr[idx])
+    actual_tpr = float(tpr[idx])
+    fp = int(round(actual_fpr * n_neg))
+    tp = int(round(actual_tpr * n_pos))
+    thresh = float(thresholds[idx])
+    return OperatingPoint(
+        target_fpr=t,
+        rule=rule,
+        tpr=actual_tpr,
+        actual_fpr=actual_fpr,
+        fp=fp,
+        tp=tp,
+        n_neg=n_neg,
+        n_pos=n_pos,
+        threshold=thresh,
+    )
 
 
 def tpr_at_fpr_np(
     labels: np.ndarray,
     scores: np.ndarray,
     target_fprs: Iterable[float] = (0.01, 0.03),
-    strict_le: bool = False,
+    strict_le: bool = True,
 ) -> Dict[float, float]:
-    """Compute TPR at target FPR levels.
-
-    Args:
-        strict_le: When False (default), matches official detect_eval.py (closest FPR index).
-                   When True, uses max TPR among points with FPR <= target_fpr.
-    """
-    fpr, tpr, _ = roc_curve_np(labels, scores)
-    out: Dict[float, float] = {}
-    for target in target_fprs:
-        t = float(target)
-        if strict_le:
-            valid = np.where(fpr <= t + 1e-12)[0]
-            out[t] = float(tpr[valid[-1]]) if len(valid) > 0 else 0.0
-        else:
-            diffs = np.abs(fpr - t)
-            # Among tied closest FPR points, pick the highest TPR (last index on the ROC curve).
-            best = np.where(np.isclose(diffs, diffs.min(), atol=1e-12, rtol=0.0))[0]
-            out[t] = float(tpr[best[-1]])
-    return out
+    """Compute TPR at target FPR levels (defaults to strict FPR <= target)."""
+    rule = "strict_le" if strict_le else "upstream_argmin"
+    return {
+        float(target): evaluate_operating_point(labels, scores, float(target), rule=rule).tpr
+        for target in target_fprs
+    }
 
 
 def summarize_binary_scores(
     mem_scores: np.ndarray,
     nmem_scores: np.ndarray,
     target_fprs: Iterable[float] = (0.01, 0.03),
-) -> Dict[str, float]:
-    """Summarize binary detection performance (memorized=1 vs non-memorized=0)."""
+) -> Dict[str, object]:
+    """Summarize binary detection performance with BOTH strict (FPR<=target) and upstream ROC rules."""
     mem = np.asarray(mem_scores, dtype=np.float64)
     nmem = np.asarray(nmem_scores, dtype=np.float64)
     scores = np.concatenate([mem, nmem])
     labels = np.concatenate([np.ones(len(mem), dtype=np.int64), np.zeros(len(nmem), dtype=np.int64)])
     auc = roc_auc_score_np(labels, scores)
-    tprs = tpr_at_fpr_np(labels, scores, target_fprs=target_fprs)
-    summary = {
+
+    summary: Dict[str, object] = {
         "auc": auc,
+        "n_pos": int(len(mem)),
+        "n_neg": int(len(nmem)),
         "mem_mean": float(mem.mean()),
         "nmem_mean": float(nmem.mean()),
+        "operating_points": {"strict_le": {}, "upstream_argmin": {}},
     }
-    for fpr_t, tpr_val in tprs.items():
-        pct = int(round(fpr_t * 100))
-        summary[f"tpr_{pct}fpr"] = tpr_val
+    for fpr_t in target_fprs:
+        pct = int(round(float(fpr_t) * 100))
+        op_strict = evaluate_operating_point(labels, scores, float(fpr_t), rule="strict_le")
+        op_up = evaluate_operating_point(labels, scores, float(fpr_t), rule="upstream_argmin")
+        summary[f"tpr_{pct}fpr"] = op_strict.tpr
+        summary[f"upstream_tpr_{pct}fpr"] = op_up.tpr
+        summary["operating_points"]["strict_le"][f"{pct}%"] = op_strict.to_dict()
+        summary["operating_points"]["upstream_argmin"][f"{pct}%"] = op_up.to_dict()
     return summary
 
 
@@ -115,9 +193,7 @@ def fit_logistic_gammas(
     """Fit L2-regularized Logistic Regression on (cosine, norm) -> (gamma_1, gamma_2, bias).
 
     Standardizes features during optimization for stable L-BFGS convergence, then maps
-    weights back to raw feature units and scales so |gamma_2| = 1.0 (keeping gamma_2 > 0
-    whenever w_norm > 0). Naturally learns the correct sign of gamma_1 (e.g., positive on
-    SD v1.4 and negative on SD v2.0 exact-score mode).
+    weights back to raw feature units and scales so |gamma_2| = 1.0.
     """
     X_raw = np.column_stack(
         [np.asarray(cos_scores, dtype=np.float64), np.asarray(norm_scores, dtype=np.float64)]
@@ -146,7 +222,6 @@ def fit_logistic_gammas(
     w_std = res.x[:2]
     b_std = float(res.x[2])
 
-    # Map back to unstandardized feature space
     w_raw = w_std / sigma
     b_raw = b_std - float(np.dot(w_raw, mu))
 

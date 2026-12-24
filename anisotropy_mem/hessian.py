@@ -1,18 +1,18 @@
-"""Hessian eigenvalue variance estimation via JVP + Arnoldi iteration (Paper Figure 1).
+"""Krylov-subspace (Arnoldi + JVP) Ritz eigenvalue diagnostics for Paper Figure 1.
 
-Paper Section 4.1:
-  The Hessian H(x_t, c) := grad^2_{x_t} log p_t(x_t | c) = J_{x_t} s_tilde(x_t, t, c)
-  characterizes the curvature of the conditional log-probability landscape:
-    - Isotropic regime (high noise, t ≈ T): H ≈ -lambda * I => small eigenvalue variance.
-    - Anisotropic regime (low noise, t ≈ 0): H has unequal eigenvalues => large variance.
-
-We estimate top-k Ritz eigenvalues of H(x_t, c) via Krylov-subspace Arnoldi iteration
-using forward-mode Jacobian-vector products (`torch.func.jvp`) with math SDPA enabled.
+Fixes Audit P1-06:
+  - Explicitly distinguishes Krylov Ritz approximations (k << latent_dim) from the full
+    Hessian spectrum.
+  - Preserves complex Ritz eigenvalues and reports `max_abs_imag` and `imag_to_real_ratio`
+    to diagnose non-symmetry / numerical drift.
+  - Reports scale-normalized anisotropy metrics (`normalized_eigval_variance` and `eigval_cv`)
+    alongside raw variance and `score_scale_factor = 1 / sqrt(1 - alpha_bar_t)`.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from typing import Callable, Tuple
 
 import numpy as np
@@ -20,6 +20,27 @@ import torch
 from torch.func import jvp
 
 from .score import prediction_to_score
+
+
+@dataclass(frozen=True)
+class HessianRitzSummary:
+    """Ritz eigenvalue spectrum statistics from k-step Arnoldi iteration."""
+
+    timestep: int
+    latent_dim: int
+    arnoldi_iters: int
+    score_scale_factor: float       # 1 / sqrt(1 - alpha_bar_t)
+    eigval_variance: float          # Var(Re(lambda_k)), scale-sensitive
+    normalized_eigval_variance: float  # Var(Re(lambda_k)) / mean(|Re(lambda_k)|)^2
+    eigval_cv: float                # std(Re(lambda_k)) / |mean(Re(lambda_k))|
+    eigval_min: float
+    eigval_max: float
+    eigval_mean: float
+    max_abs_imag: float
+    imag_to_real_ratio: float
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 @contextmanager
@@ -49,8 +70,9 @@ def arnoldi_hessian_eigenvalues(
     device: torch.device = torch.device("cpu"),
     seed: int = 42,
     eps: float = 1e-12,
+    return_complex: bool = False,
 ) -> np.ndarray:
-    """Estimate top Ritz eigenvalues of a linear operator via Arnoldi iteration."""
+    """Estimate k Ritz eigenvalues of a linear operator via re-orthogonalized Arnoldi iteration."""
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
     b = torch.randn(dim, device=device, dtype=torch.float32, generator=gen)
@@ -63,7 +85,6 @@ def arnoldi_hessian_eigenvalues(
     actual_k = num_iters
     for k in range(num_iters):
         v = jvp_fn(Q[:, k]).reshape(-1).float()
-        # Modified Gram-Schmidt orthogonalization (with re-orthogonalization for stability)
         for _ in range(2):
             for j in range(k + 1):
                 proj = torch.dot(Q[:, j], v)
@@ -78,11 +99,11 @@ def arnoldi_hessian_eigenvalues(
 
     H_small = H[:actual_k, :actual_k].cpu().numpy()
     eigvals = np.linalg.eigvals(H_small)
-    return np.real(eigvals)
+    return eigvals if return_complex else np.real(eigvals)
 
 
 @torch.no_grad()
-def estimate_hessian_eigenvalue_variance(
+def estimate_hessian_ritz_summary(
     unet,
     scheduler,
     latents: torch.Tensor,
@@ -93,8 +114,8 @@ def estimate_hessian_eigenvalue_variance(
     prediction_type: str = "epsilon",
     arnoldi_iters: int = 16,
     seed: int = 42,
-) -> Tuple[float, np.ndarray]:
-    """Compute Ritz eigenvalues and variance of H(x_t, c) = J_{x_t} s_tilde(x_t, t, c)."""
+) -> Tuple[HessianRitzSummary, np.ndarray]:
+    """Compute Ritz eigenvalue summary (raw + scale-normalized + imaginary diagnostics)."""
     assert latents.shape[0] == 1, "Hessian JVP probe expects batch size 1."
     device = latents.device
     orig_dtype = unet.dtype
@@ -102,9 +123,12 @@ def estimate_hessian_eigenvalue_variance(
     if switched_dtype:
         unet.to(dtype=torch.float32)
 
+    t_int = int(timestep.item())
+    alpha_bar = scheduler.alphas_cumprod[t_int]
+    score_scale = float(1.0 / max((1.0 - float(alpha_bar)) ** 0.5, 1e-12))
+
     try:
         prompt_embeds = torch.cat([uncond_embeds[:1], cond_embeds[:1]], dim=0).float()
-        alpha_bar = scheduler.alphas_cumprod[int(timestep.item())]
         shape = latents.shape
 
         def guided_score_fn(x: torch.Tensor) -> torch.Tensor:
@@ -124,14 +148,46 @@ def estimate_hessian_eigenvalue_variance(
             return jvp_out
 
         with jvp_sdpa_context(device):
-            eigvals = arnoldi_hessian_eigenvalues(
+            eigvals_c = arnoldi_hessian_eigenvalues(
                 jvp_op,
                 dim=latents.numel(),
                 num_iters=arnoldi_iters,
                 device=device,
                 seed=seed,
+                return_complex=True,
             )
     finally:
         if switched_dtype:
             unet.to(dtype=orig_dtype)
-    return float(np.var(eigvals)), eigvals
+
+    re = np.real(eigvals_c)
+    im = np.imag(eigvals_c)
+    raw_var = float(np.var(re))
+    mean_abs = float(np.mean(np.abs(re)))
+    abs_mean = abs(float(np.mean(re)))
+    norm_var = float(raw_var / (mean_abs ** 2 + 1e-12))
+    cv = float(np.sqrt(raw_var) / (abs_mean + 1e-12))
+    max_imag = float(np.max(np.abs(im)))
+    max_real = float(np.max(np.abs(re)))
+
+    summary = HessianRitzSummary(
+        timestep=t_int,
+        latent_dim=int(latents.numel()),
+        arnoldi_iters=int(arnoldi_iters),
+        score_scale_factor=score_scale,
+        eigval_variance=raw_var,
+        normalized_eigval_variance=norm_var,
+        eigval_cv=cv,
+        eigval_min=float(re.min()),
+        eigval_max=float(re.max()),
+        eigval_mean=float(re.mean()),
+        max_abs_imag=max_imag,
+        imag_to_real_ratio=float(max_imag / (max_real + 1e-12)),
+    )
+    return summary, eigvals_c
+
+
+def estimate_hessian_eigenvalue_variance(*args, **kwargs) -> Tuple[float, np.ndarray]:
+    """Backwards-compatible wrapper returning (raw_variance, real_eigenvalues)."""
+    summary, eigvals_c = estimate_hessian_ritz_summary(*args, **kwargs)
+    return summary.eigval_variance, np.real(eigvals_c)

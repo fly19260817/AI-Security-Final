@@ -1,16 +1,10 @@
 """Anisotropy diagnostic & paper figure reproduction suite (Figures 1, 2, 3 & t-sweep).
 
-Modes:
-  - fig1  : Hessian eigenvalue variance across denoising trajectory via JVP + Arnoldi (Section 4.1).
-  - fig2  : Isotropy (t ≈ T) vs Anisotropy (t ≈ 0) norm distributions, KDE & KL divergence (Appendix A.3.1).
-  - fig3  : Spatial cosine similarity heatmaps for memorized vs non-memorized prompts (Section 4.2).
-  - sweep : Multi-timestep AUC & KL divergence sweep across arbitrary DDIM indices.
-
-Examples:
-  python scripts/analyze_anisotropy.py --task fig1 --model sd14 --step_stride 5 --arnoldi_iters 12
-  python scripts/analyze_anisotropy.py --task fig2 --model sd14 --max_prompts 500
-  python scripts/analyze_anisotropy.py --task fig3 --model sd14 --num_examples 5
-  python scripts/analyze_anisotropy.py --task sweep --model sd14 --max_prompts 100 --sweep_steps 0 10 25 40 47 48 49
+Fixes Audit P1-05, P1-06, P1-07:
+  - Figure 1 reports Krylov Ritz eigenvalue approximations with latent_dim, arnoldi_iters,
+    score_scale_factor, scale-normalized variance/CV, and imaginary-part diagnostics.
+  - All JSON summaries record git provenance, prompt counts, and whether the full benchmark
+    prompt set was used.
 """
 
 from __future__ import annotations
@@ -30,9 +24,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from anisotropy_mem.config import MODEL_SPECS, OUTPUT_DIR, load_prompts
+from anisotropy_mem.config import MODEL_SPECS, OUTPUT_DIR, get_git_provenance, load_prompts
 from anisotropy_mem.evaluation import compute_kde_kl, summarize_binary_scores
-from anisotropy_mem.hessian import estimate_hessian_eigenvalue_variance
+from anisotropy_mem.hessian import estimate_hessian_ritz_summary
 from anisotropy_mem.metrics import probe_single_timestep
 from anisotropy_mem.pipeline import (
     encode_prompt_pair,
@@ -56,7 +50,7 @@ def _save_diverging_heatmap(cos_map_2d: np.ndarray, out_path: Path, scale: int =
 
 
 def run_fig1(args, pipe, spec, pred_type: str, device: torch.device, out_dir: Path) -> None:
-    """Reproduce Paper Figure 1: variance of Hessian eigenvalues across DDIM denoising."""
+    """Reproduce Paper Figure 1 via k-step Arnoldi Krylov Ritz approximation."""
     prompt = args.prompt or load_prompts(spec.mem_prompts, 1)[0]
     pipe.scheduler.set_timesteps(args.num_inference_steps, device=device)
     timesteps = pipe.scheduler.timesteps
@@ -66,9 +60,9 @@ def run_fig1(args, pipe, spec, pred_type: str, device: torch.device, out_dir: Pa
     prompt_embeds = torch.cat([uncond_emb, cond_emb], dim=0)
 
     records = []
-    for step_idx, t in enumerate(tqdm(timesteps, desc="Fig1 Hessian trajectory")):
+    for step_idx, t in enumerate(tqdm(timesteps, desc="Fig1 Krylov Ritz Hessian trajectory")):
         if step_idx % args.step_stride == 0 or step_idx == len(timesteps) - 1:
-            var_val, eigvals = estimate_hessian_eigenvalue_variance(
+            ritz, _ = estimate_hessian_ritz_summary(
                 unet=pipe.unet,
                 scheduler=pipe.scheduler,
                 latents=latents,
@@ -80,17 +74,15 @@ def run_fig1(args, pipe, spec, pred_type: str, device: torch.device, out_dir: Pa
                 arnoldi_iters=args.arnoldi_iters,
                 seed=args.seed,
             )
-            records.append({
-                "step_idx": step_idx,
-                "timestep": int(t.item()),
-                "eigval_variance": var_val,
-                "eigval_min": float(eigvals.min()),
-                "eigval_max": float(eigvals.max()),
-                "eigval_mean": float(eigvals.mean()),
-            })
-            print(f"  step={step_idx:2d} (t={int(t.item()):3d}): Hessian eigval var = {var_val:.4e}", flush=True)
+            entry = {"step_idx": step_idx, **ritz.to_dict()}
+            records.append(entry)
+            print(
+                f"  step={step_idx:2d} (t={ritz.timestep:3d}): raw_var={ritz.eigval_variance:.4e} | "
+                f"norm_var={ritz.normalized_eigval_variance:.4f} | cv={ritz.eigval_cv:.4f} | "
+                f"imag/real={ritz.imag_to_real_ratio:.4f}",
+                flush=True,
+            )
 
-        # Advance DDIM denoising step x_t -> x_{t-1}
         with torch.no_grad():
             pair = torch.cat([latents, latents], dim=0)
             scaled = pipe.scheduler.scale_model_input(pair, t)
@@ -99,10 +91,21 @@ def run_fig1(args, pipe, spec, pred_type: str, device: torch.device, out_dir: Pa
             guided = uc_pred + spec.default_guidance_scale * (c_pred - uc_pred)
             latents = pipe.scheduler.step(guided, t, latents, return_dict=False)[0]
 
-    out_path = out_dir / "fig1_hessian_variance.json"
+    out_path = out_dir / f"fig1_hessian_ritz_k{args.arnoldi_iters}_stride{args.step_stride}_seed{args.seed}.json"
+    payload = {
+        "git": get_git_provenance(),
+        "approximation": "krylov_ritz_arnoldi",
+        "note": "Ritz eigenvalue approximation from k Arnoldi iterations (k << latent_dim), not full Hessian spectrum.",
+        "model": spec.key,
+        "prompt": prompt,
+        "seed": args.seed,
+        "arnoldi_iters": args.arnoldi_iters,
+        "step_stride": args.step_stride,
+        "trajectory": records,
+    }
     with open(out_path, "w", encoding="utf-8") as f:
-        json.dump({"model": spec.key, "prompt": prompt, "arnoldi_iters": args.arnoldi_iters, "trajectory": records}, f, indent=2)
-    print(f"[DONE] Saved Figure 1 Hessian variance trajectory to {out_path}")
+        json.dump(payload, f, indent=2)
+    print(f"[DONE] Saved Figure 1 Krylov Ritz trajectory to {out_path}")
 
 
 def run_timestep_sweep(
@@ -115,7 +118,7 @@ def run_timestep_sweep(
     out_dir: Path,
     tag: str,
 ) -> None:
-    """Single-forward-pass-per-timestep sweep for Figure 2 (isotropy vs anisotropy) or full sweep."""
+    """Single-forward-pass-per-timestep sweep for Figure 2 or multi-timestep analysis."""
     mem_prompts = load_prompts(spec.mem_prompts, args.max_prompts)
     nmem_prompts = load_prompts(spec.nmem_prompts, args.max_prompts)
     pipe.scheduler.set_timesteps(args.num_inference_steps, device=device)
@@ -156,7 +159,7 @@ def run_timestep_sweep(
 
         norm_stats = summarize_binary_scores(mn, nn_)
         cos_stats = summarize_binary_scores(mc, nc)
-        cos_oriented = summarize_binary_scores(-mc, -nc) if cos_stats["auc"] < 0.5 else cos_stats
+        posthoc_flipped_cos_auc = max(float(cos_stats["auc"]), 1.0 - float(cos_stats["auc"]))
 
         is_low_noise = t_val < 200
         kl_norm = compute_kde_kl(mn, nn_, clip_max=args.clip_aniso if is_low_noise else None)
@@ -167,22 +170,44 @@ def run_timestep_sweep(
             "timestep": t_val,
             "norm_stats": norm_stats,
             "cosine_stats": cos_stats,
-            "cosine_oriented_auc": cos_oriented["auc"],
+            "posthoc_diagnostic_flipped_cos_auc": posthoc_flipped_cos_auc,
             "norm_kde_kl": kl_norm,
             "cosine_kde_kl": kl_cos,
         }
         results.append(entry)
-        np.savez(out_dir / f"{tag}_step{step_idx:02d}_t{t_val}.npz", mem_norm=mn, nmem_norm=nn_, mem_cos=mc, nmem_cos=nc)
+        np.savez(
+            out_dir / f"{tag}_n{len(mn)}x{len(nn_)}_step{step_idx:02d}_t{t_val}_{args.score_mode}.npz",
+            mem_norm=mn,
+            nmem_norm=nn_,
+            mem_cos=mc,
+            nmem_cos=nc,
+        )
         print(
             f"[step={step_idx:2d}, t={t_val:3d}] "
-            f"Norm AUC={norm_stats['auc']:.3f} (KL={kl_norm['kl_mem_vs_nmem']:.3f}) | "
-            f"Cos AUC={cos_stats['auc']:.3f} (oriented={cos_oriented['auc']:.3f}, KL={kl_cos['kl_mem_vs_nmem']:.3f})",
+            f"Norm AUC={norm_stats['auc']:.4f} (KL={kl_norm['kl_mem_vs_nmem']:.3f}) | "
+            f"Cos AUC={cos_stats['auc']:.4f} (posthoc_flipped={posthoc_flipped_cos_auc:.4f}, KL={kl_cos['kl_mem_vs_nmem']:.3f})",
             flush=True,
         )
 
-    out_json = out_dir / f"{tag}_summary.json"
+    out_json = out_dir / f"{tag}_n{len(mem_prompts)}x{len(nmem_prompts)}_{args.score_mode}_seed{args.seed}.json"
     with open(out_json, "w", encoding="utf-8") as f:
-        json.dump({"model": spec.key, "prediction_type": pred_type, "results": results}, f, indent=2)
+        json.dump(
+            {
+                "git": get_git_provenance(),
+                "model": spec.key,
+                "prediction_type": pred_type,
+                "score_mode": args.score_mode,
+                "seed": args.seed,
+                "n_mem_prompts": len(mem_prompts),
+                "n_nmem_prompts": len(nmem_prompts),
+                "is_full_benchmark_set": (
+                    len(mem_prompts) == spec.expected_mem_count and len(nmem_prompts) == spec.expected_nmem_count
+                ),
+                "results": results,
+            },
+            f,
+            indent=2,
+        )
     print(f"[DONE] Saved {tag} summary to {out_json}")
 
 
@@ -194,7 +219,7 @@ def run_fig3(args, pipe, spec, pred_type: str, device: torch.device, out_dir: Pa
     t_low = pipe.scheduler.timesteps[spec.t_low_idx]
     uncond_emb, _ = encode_prompt_pair(pipe, "", num_images_per_prompt=1, device=device)
 
-    fig3_dir = out_dir / "fig3_heatmaps"
+    fig3_dir = out_dir / f"fig3_heatmaps_{args.score_mode}_seed{args.seed}"
     fig3_dir.mkdir(parents=True, exist_ok=True)
     meta = []
 
@@ -236,7 +261,7 @@ def run_fig3(args, pipe, spec, pred_type: str, device: torch.device, out_dir: Pa
             print(f"  [{split}_{i:02d}] mean_cos={cos_2d.mean():+.4f} -> {png_path.name}", flush=True)
 
     with open(fig3_dir / "fig3_metadata.json", "w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2)
+        json.dump({"git": get_git_provenance(), "examples": meta}, f, indent=2)
     print(f"[DONE] Saved Figure 3 spatial heatmaps to {fig3_dir}")
 
 
@@ -254,11 +279,14 @@ def main() -> None:
     parser.add_argument("--sweep_steps", type=int, nargs="+", default=[0, 10, 25, 40, 47, 48, 49])
     parser.add_argument("--clip_aniso", type=float, default=None, help="Optional upper clip for low-noise norm KDE (e.g. 2.0 when probing raw eps).")
     parser.add_argument("--mode", choices=["x,c|x", "x,x|c", "x|c,c|x"], default="x,c|x")
-    parser.add_argument("--score_mode", choices=["exact", "raw_pred"], default="exact")
+    parser.add_argument("--score_mode", choices=["exact", "raw_pred", "upstream_pipe"], default="exact")
     parser.add_argument("--dtype", choices=["bfloat16", "float16", "float32"], default="bfloat16")
     parser.add_argument("--output_dir", type=Path, default=OUTPUT_DIR / "analysis")
-    args = parser.parse_args()
+    return parser.parse_args()
 
+
+if __name__ == "__main__":
+    args = main()
     spec = MODEL_SPECS[args.model]
     dtype = getattr(torch, args.dtype)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -271,12 +299,12 @@ def main() -> None:
     if args.task == "fig1":
         run_fig1(args, pipe, spec, pred_type, device, out_dir)
     elif args.task == "fig2":
-        run_timestep_sweep(args, pipe, spec, pred_type, [spec.t_high_idx, spec.t_low_idx % args.num_inference_steps], device, out_dir, tag="fig2")
+        run_timestep_sweep(
+            args, pipe, spec, pred_type,
+            [spec.t_high_idx, spec.t_low_idx % args.num_inference_steps],
+            device, out_dir, tag="fig2",
+        )
     elif args.task == "fig3":
         run_fig3(args, pipe, spec, pred_type, device, out_dir)
     elif args.task == "sweep":
         run_timestep_sweep(args, pipe, spec, pred_type, args.sweep_steps, device, out_dir, tag="sweep")
-
-
-if __name__ == "__main__":
-    main()

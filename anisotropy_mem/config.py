@@ -1,4 +1,4 @@
-"""Central configuration and paper reference presets for arXiv:2601.20642.
+"""Central configuration, presets, and provenance utilities for arXiv:2601.20642.
 
 Paper:
   Detecting and Mitigating Memorization in Diffusion Models through Anisotropy
@@ -10,7 +10,9 @@ identically under WSL (/mnt/h/...) and native Windows (H:\\...).
 
 from __future__ import annotations
 
+import hashlib
 import os
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -23,6 +25,8 @@ PROMPTS_DIR = Path(os.environ.get("PROMPTS_DIR", OFFICIAL_REPO_DIR / "prompts"))
 OUTPUT_DIR = Path(os.environ.get("OUTPUT_DIR", PROJECT_ROOT / "outputs"))
 
 DEFAULT_SEEDS: Tuple[int, ...] = (42, 51, 53)
+UPSTREAM_REPO_URL = "https://github.com/rohanasthana/memorization-anisotropy.git"
+UPSTREAM_REPO_COMMIT = "fdb375d"
 
 
 @dataclass(frozen=True)
@@ -35,21 +39,22 @@ class ModelSpec:
     prediction_type: str  # "epsilon" or "v_prediction"
     mem_prompts: Path
     nmem_prompts: Path
-    # Eq. (14): M(x_T, c) = gamma_1 * cos(s_delta, s_uc) + gamma_2 * ||s_delta||
-    # Paper Table 5 uses gamma_1 for cosine alignment and gamma_2 for score-diff norm.
-    # Note: for SD v2.0 (v_prediction), exact score conversion produces negative alignment
-    # polarity for memorized prompts (mem < nmem), so we also store `calibrated_gamma_1`
-    # alongside the paper's Table 5 value (`paper_gamma_1`).
-    gamma_1: float  # recommended cosine weight (exact-score mode)
-    gamma_2: float  # recommended norm weight (exact-score mode)
-    paper_gamma_1: float  # literal Table 5 / official eval value
+    expected_mem_count: int
+    expected_nmem_count: int
+    # Paper Eq. (14) & Table 5 weights: M = gamma_1 * cos + gamma_2 * norm
+    paper_gamma_1: float
     paper_gamma_2: float
+    # Upstream detect_eval.py (fdb375d) weights:
+    # (note upstream swapped variable names: gamma_1=norm, gamma_2=cos; normalized here to gamma_1=cos, gamma_2=norm)
+    upstream_gamma_1: float
+    upstream_gamma_2: float
     default_guidance_scale: float = 7.5
     default_num_inference_steps: int = 50
-    # DDIM 50-step schedule (leading spacing): timesteps[0]=981 (t≈T), timesteps[-1]=1 (t≈0).
-    # Paper Section 5.1 & Table 4 confirm t=1 (timesteps[-1]) is the optimal low-noise probe.
+    # Paper Section 5.1 & Table 4: t_high = timesteps[0] (981), t_low = timesteps[-1] (1)
     t_high_idx: int = 0
     t_low_idx: int = -1
+    # Upstream pipe.py (fdb375d) line 614 uses timesteps[-3] (41)
+    upstream_t_low_idx: int = -3
     paper_ref: Dict[int, Dict[str, float]] = field(default_factory=dict)
 
 
@@ -61,10 +66,12 @@ MODEL_SPECS: Dict[str, ModelSpec] = {
         prediction_type="epsilon",
         mem_prompts=PROMPTS_DIR / "sd1_mem.txt",
         nmem_prompts=PROMPTS_DIR / "sd1_nmem.txt",
-        gamma_1=2.0,
-        gamma_2=1.0,
+        expected_mem_count=500,
+        expected_nmem_count=500,
         paper_gamma_1=2.0,
         paper_gamma_2=1.0,
+        upstream_gamma_1=2.0,
+        upstream_gamma_2=1.0,
         paper_ref={
             1: {"auc": 0.994, "auc_std": 0.001, "tpr_1fpr": 0.935, "tpr_1fpr_std": 0.002, "time_10": 1.10},
             4: {"auc": 0.999, "auc_std": 0.001, "tpr_1fpr": 0.984, "tpr_1fpr_std": 0.002, "time_10": 3.40},
@@ -77,13 +84,12 @@ MODEL_SPECS: Dict[str, ModelSpec] = {
         prediction_type="v_prediction",
         mem_prompts=PROMPTS_DIR / "sd2_mem.txt",
         nmem_prompts=PROMPTS_DIR / "sd2_nmem.txt",
-        # Empirically verified on SD v2.0 (v_prediction): exact score cosine has flipped
-        # polarity (AUC(-cos)=0.855 vs AUC(+cos)=0.145), so gamma_1=-2.0 lifts TPR@1%FPR
-        # from 0.753 (norm-only) to ~0.799, matching/exceeding Paper Table 1 (0.791).
-        gamma_1=-2.0,
-        gamma_2=1.0,
+        expected_mem_count=219,
+        expected_nmem_count=500,
         paper_gamma_1=0.1,
         paper_gamma_2=1.0,
+        upstream_gamma_1=0.1,
+        upstream_gamma_2=1.0,
         paper_ref={
             1: {"auc": 0.953, "auc_std": 0.016, "tpr_1fpr": 0.791, "tpr_1fpr_std": 0.015, "time_10": 2.20},
             4: {"auc": 0.981, "auc_std": 0.003, "tpr_1fpr": 0.890, "tpr_1fpr_std": 0.009, "time_10": 7.30},
@@ -96,14 +102,16 @@ MODEL_SPECS: Dict[str, ModelSpec] = {
         prediction_type="epsilon",
         mem_prompts=PROMPTS_DIR / "RV_mem.txt",
         nmem_prompts=PROMPTS_DIR / "RV_nmem.txt",
-        # Official pipe.py inadvertently applied v_prediction scaling (~0.076x) to RV5.1
-        # and then used gamma_norm=2, gamma_cos=1, which is equivalent to gamma_1≈6.5, gamma_2=1.0
-        # in true epsilon-score units. Using gamma_1=6.5, gamma_2=1.0 reproduces Table 8 cleanly
-        # while keeping physically correct epsilon-score math.
-        gamma_1=6.5,
-        gamma_2=1.0,
+        expected_mem_count=90,
+        expected_nmem_count=90,
+        # Paper Appendix A.6 does not list a separate Table 5 gamma row for RV5.1;
+        # default paper preset uses unit weights (1.0, 1.0) per Appendix A.5 recommendation,
+        # while upstream_compat reproduces fdb375d (gamma_1=1.0, gamma_2=2.0 with v-formula norm),
+        # and compute_upstream_equiv_gamma1(alpha_bar_t) computes the exact dynamic equivalent.
         paper_gamma_1=1.0,
-        paper_gamma_2=2.0,
+        paper_gamma_2=1.0,
+        upstream_gamma_1=1.0,
+        upstream_gamma_2=2.0,
         paper_ref={
             1: {"auc": 0.967, "auc_std": 0.003, "tpr_1fpr": 0.778, "tpr_1fpr_std": 0.002, "time_10": 1.10},
             4: {"auc": 0.975, "auc_std": 0.002, "tpr_1fpr": 0.756, "tpr_1fpr_std": 0.004, "time_10": 3.40},
@@ -137,6 +145,18 @@ EVAL_PATHS: Dict[str, Path] = {
 }
 
 
+def compute_rv51_upstream_equiv_gamma1(alpha_bar_t: float) -> float:
+    """Exact dynamic gamma_1 (with gamma_2=1.0) matching upstream RV5.1 v-formula scaling at alpha_bar_t.
+
+    Upstream pipe.py (fdb375d) applied v-pred norm scaling sqrt(alpha_bar)/(1-alpha_bar) to RV5.1's
+    epsilon prediction (a factor of sqrt(alpha_bar)/sqrt(1-alpha_bar) relative to true epsilon score)
+    with detect_eval.py weights gamma_cos=1, gamma_norm=2. Thus the exact linear equivalent with
+    gamma_2=1.0 on true epsilon score norm is 0.5 * sqrt((1 - alpha_bar) / alpha_bar).
+    """
+    a = max(min(float(alpha_bar_t), 1.0 - 1e-12), 1e-12)
+    return 0.5 * ((1.0 - a) / a) ** 0.5
+
+
 def resolve_model_path(spec: ModelSpec) -> str:
     """Return local weights directory if complete, else fallback HF/ModelScope repo id."""
     if spec.local_path.exists() and (spec.local_path / "model_index.json").exists():
@@ -155,8 +175,47 @@ def resolve_sscd_path(override: Optional[Path] = None) -> Optional[Path]:
     return None
 
 
+def make_prompt_id(prompt: str) -> str:
+    """Deterministic stable identifier derived from prompt text."""
+    return hashlib.sha1(prompt.strip().encode("utf-8")).hexdigest()[:12]
+
+
+def file_sha256(path: Path) -> Optional[str]:
+    if not path.exists():
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def get_git_provenance(repo_dir: Path = PROJECT_ROOT) -> Dict[str, Optional[str | bool]]:
+    """Record current git commit hash and dirty state for output traceability."""
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        status = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "status", "--porcelain"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return {"commit": sha, "dirty": bool(status)}
+    except Exception:
+        return {"commit": None, "dirty": None}
+
+
 def load_prompts(path: Path, max_prompts: Optional[int] = None) -> List[str]:
     """Load non-empty stripped prompt lines from a text file."""
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Prompt file not found: {path}\n"
+            f"Clone the upstream reference prompts ({UPSTREAM_REPO_URL}, commit {UPSTREAM_REPO_COMMIT}) "
+            f"into {OFFICIAL_REPO_DIR} or set PROMPTS_DIR / --mem_prompts / --nmem_prompts."
+        )
     with open(path, "r", encoding="utf-8") as f:
         prompts = [line.strip() for line in f if line.strip()]
     if max_prompts is not None:

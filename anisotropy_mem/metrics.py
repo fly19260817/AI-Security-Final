@@ -4,13 +4,18 @@ Eq. (14):
     M(x_T, c) = gamma_1 * cos(s_delta(x_T, t_low, c), s_uncond(x_T, t_low))
               + gamma_2 * ||s_delta(x_T, t_high, c)||_2
 
-where:
-    s_uncond(x_T, t) = s_theta(x_T, t, empty)
-    s_cond(x_T, t, c) = s_theta(x_T, t, c)
-    s_delta(x_T, t, c) = s_cond(x_T, t, c) - s_uncond(x_T, t)
-
-Computed directly on pure Gaussian noise x_T ~ N(0, I) in two batched UNet forward
-passes (one at t_high ≈ T, one at t_low ≈ 0) without any iterative denoising.
+Score modes (explicitly separated to avoid conflating paper spec, upstream code, and ablations):
+  - 'exact' (default):
+      Exact score conversion for BOTH norm and cosine:
+        epsilon      -> s = -eps / sqrt(1 - alpha_bar)
+        v_prediction -> s = -(sqrt(alpha_bar) / sqrt(1 - alpha_bar)) * v - x_t
+  - 'raw_pred':
+      Raw UNet predictions (eps or v) used consistently for BOTH norm and cosine.
+  - 'upstream_pipe':
+      Faithfully reproduces upstream memorization-anisotropy/local_model/pipe.py (commit fdb375d):
+        * sd_ver == 1 (epsilon): unscaled ||eps_c - eps_uc|| for norm; raw eps for cosine.
+        * sd_ver != 1 (v_prediction / RV5.1): (sqrt(alpha_bar) * (out_c - out_uc)) / (1 - alpha_bar)
+          for norm; raw UNet outputs for cosine.
 """
 
 from __future__ import annotations
@@ -33,9 +38,11 @@ class TimestepProbeOutput:
     per_sample_cosine: torch.Tensor    # shape (n,)
     norm_score: torch.Tensor           # scalar mean over n
     cosine_score: torch.Tensor         # scalar mean over n
-    cosine_map: Optional[torch.Tensor] = None  # shape (n, H, W)
-    s_uncond: Optional[torch.Tensor] = None    # shape (n, C, H, W)
-    s_delta: Optional[torch.Tensor] = None     # shape (n, C, H, W)
+    raw_per_sample_norm: Optional[torch.Tensor] = None    # shape (n,), raw UNet diff norm
+    raw_per_sample_cosine: Optional[torch.Tensor] = None  # shape (n,), raw UNet cosine
+    cosine_map: Optional[torch.Tensor] = None             # shape (n, H, W)
+    s_uncond: Optional[torch.Tensor] = None               # shape (n, C, H, W)
+    s_delta: Optional[torch.Tensor] = None                # shape (n, C, H, W)
 
 
 @dataclass
@@ -49,6 +56,8 @@ class AnisotropyMetricOutput:
     per_sample_cosine: torch.Tensor    # shape (n,)
     t_high: int
     t_low: int
+    raw_per_sample_norm: Optional[torch.Tensor] = None
+    raw_per_sample_cosine: Optional[torch.Tensor] = None
     cosine_map: Optional[torch.Tensor] = None  # shape (n, H, W) if requested
 
 
@@ -92,22 +101,12 @@ def probe_single_timestep(
     mode: str = "x,c|x",
     normalization: str = "none",
     score_mode: str = "exact",
+    upstream_sd_ver: Optional[int] = None,
     return_maps: bool = False,
+    return_raw_pred: bool = False,
     eps: float = 1e-8,
 ) -> TimestepProbeOutput:
-    """Probe the UNet at ONE timestep with a single batched (uncond, cond) forward pass.
-
-    Useful both as a building block for Eq. (14) and for single-timestep analysis
-    (Figure 2 KDE/KL, Figure 3 cosine heatmaps, multi-timestep sweeps) without
-    running redundant forward passes.
-
-    Args:
-        score_mode:
-            - 'exact' (default): convert UNet output via exact score formula
-              (epsilon -> -eps/sqrt(1-a), v_prediction -> -(sqrt(a)/sqrt(1-a))*v - x_t).
-            - 'raw_pred': use raw UNet outputs directly for cosine similarity and
-              exact score scaling for norm (matches official repo pipe.py cosine behavior).
-    """
+    """Probe the UNet at ONE timestep with a single batched (uncond, cond) forward pass."""
     n = latents.shape[0]
     prompt_embeds = torch.cat([uncond_embeds, cond_embeds], dim=0)
     latent_pair = torch.cat([latents, latents], dim=0)
@@ -120,26 +119,54 @@ def probe_single_timestep(
         return_dict=False,
     )[0]
     raw_uc, raw_c = raw_out.chunk(2, dim=0)
+    raw_uc_n = normalize_field(raw_uc.float(), normalization)
+    raw_c_n = normalize_field(raw_c.float(), normalization)
+
     alpha_bar = _get_alpha_bar(scheduler, timestep)
 
-    s_uc = prediction_to_score(raw_uc, lat_scaled[:n], alpha_bar, prediction_type)
-    s_c = prediction_to_score(raw_c, lat_scaled[n:], alpha_bar, prediction_type)
-
-    s_uc_n = normalize_field(s_uc, normalization)
-    s_c_n = normalize_field(s_c, normalization)
-    s_delta = s_c_n - s_uc_n
-    per_sample_norm = torch.norm(s_delta.reshape(n, -1), p=2, dim=1)
-
     if score_mode == "exact":
+        s_uc = prediction_to_score(raw_uc, lat_scaled[:n], alpha_bar, prediction_type)
+        s_c = prediction_to_score(raw_c, lat_scaled[n:], alpha_bar, prediction_type)
+        s_uc_n = normalize_field(s_uc, normalization)
+        s_c_n = normalize_field(s_c, normalization)
+        s_delta = s_c_n - s_uc_n
         cos_a, cos_b = s_uc_n, s_c_n
     elif score_mode == "raw_pred":
-        cos_a = normalize_field(raw_uc.float(), normalization)
-        cos_b = normalize_field(raw_c.float(), normalization)
+        s_uc_n = raw_uc_n
+        s_c_n = raw_c_n
+        s_delta = s_c_n - s_uc_n
+        cos_a, cos_b = raw_uc_n, raw_c_n
+    elif score_mode == "upstream_pipe":
+        # Matches memorization-anisotropy/local_model/pipe.py (commit fdb375d)
+        is_sd1_branch = (upstream_sd_ver == 1) if upstream_sd_ver is not None else (prediction_type == "epsilon")
+        if is_sd1_branch:
+            s_uc_n = raw_uc_n
+            s_c_n = raw_c_n
+            s_delta = s_c_n - s_uc_n
+        else:
+            alpha = torch.as_tensor(alpha_bar, device=raw_uc.device, dtype=torch.float32)
+            sqrt_a = torch.sqrt(alpha.clamp(min=1e-12))
+            one_minus_a = (1.0 - alpha).clamp(min=1e-12)
+            s_uc_n = (sqrt_a * raw_uc.float() - lat_scaled[:n].float()) / one_minus_a
+            s_c_n = (sqrt_a * raw_c.float() - lat_scaled[n:].float()) / one_minus_a
+            s_uc_n = normalize_field(s_uc_n, normalization)
+            s_c_n = normalize_field(s_c_n, normalization)
+            s_delta = s_c_n - s_uc_n
+        cos_a, cos_b = raw_uc_n, raw_c_n
     else:
-        raise ValueError(f"Unsupported score_mode: {score_mode!r}. Expected 'exact' or 'raw_pred'.")
+        raise ValueError(
+            f"Unsupported score_mode: {score_mode!r}. Expected 'exact', 'raw_pred', or 'upstream_pipe'."
+        )
 
+    per_sample_norm = torch.norm(s_delta.reshape(n, -1), p=2, dim=1)
     cos_map = compute_cosine_alignment(cos_a, cos_b, mode=mode, eps=eps)  # (n, H, W)
     per_sample_cosine = cos_map.mean(dim=(1, 2))
+
+    raw_ps_norm = None
+    raw_ps_cos = None
+    if return_raw_pred:
+        raw_ps_norm = torch.norm((raw_c_n - raw_uc_n).reshape(n, -1), p=2, dim=1)
+        raw_ps_cos = compute_cosine_alignment(raw_uc_n, raw_c_n, mode=mode, eps=eps).mean(dim=(1, 2))
 
     return TimestepProbeOutput(
         timestep=int(timestep.item()) if isinstance(timestep, torch.Tensor) else int(timestep),
@@ -147,6 +174,8 @@ def probe_single_timestep(
         per_sample_cosine=per_sample_cosine,
         norm_score=per_sample_norm.mean(),
         cosine_score=per_sample_cosine.mean(),
+        raw_per_sample_norm=raw_ps_norm,
+        raw_per_sample_cosine=raw_ps_cos,
         cosine_map=cos_map if return_maps else None,
         s_uncond=s_uc_n if return_maps else None,
         s_delta=s_delta if return_maps else None,
@@ -167,15 +196,12 @@ def compute_anisotropy_metric(
     mode: str = "x,c|x",
     normalization: str = "none",
     score_mode: str = "exact",
+    upstream_sd_ver: Optional[int] = None,
     return_cosine_map: bool = False,
+    return_raw_pred: bool = False,
     eps: float = 1e-8,
 ) -> AnisotropyMetricOutput:
-    """Compute Eq. (14) metric M(x_T, c) in two batched UNet forward passes.
-
-    Fully differentiable w.r.t. `cond_embeds` (and `latents`) when called with gradients
-    enabled, so the exact same function drives both detection and Eq. (15) mitigation.
-    """
-    # 1. Isotropic high-noise probe (t_high ≈ T) -> score-difference norm
+    """Compute Eq. (14) metric M(x_T, c) in two batched UNet forward passes."""
     high_probe = probe_single_timestep(
         unet=unet,
         scheduler=scheduler,
@@ -187,11 +213,12 @@ def compute_anisotropy_metric(
         mode=mode,
         normalization=normalization,
         score_mode=score_mode,
+        upstream_sd_ver=upstream_sd_ver,
         return_maps=False,
+        return_raw_pred=return_raw_pred,
         eps=eps,
     )
 
-    # 2. Anisotropic low-noise probe (t_low ≈ 0) on the SAME pure noise x_T -> angular alignment
     low_probe = probe_single_timestep(
         unet=unet,
         scheduler=scheduler,
@@ -203,7 +230,9 @@ def compute_anisotropy_metric(
         mode=mode,
         normalization=normalization,
         score_mode=score_mode,
+        upstream_sd_ver=upstream_sd_ver,
         return_maps=return_cosine_map,
+        return_raw_pred=return_raw_pred,
         eps=eps,
     )
 
@@ -217,5 +246,7 @@ def compute_anisotropy_metric(
         per_sample_cosine=low_probe.per_sample_cosine,
         t_high=high_probe.timestep,
         t_low=low_probe.timestep,
+        raw_per_sample_norm=high_probe.raw_per_sample_norm,
+        raw_per_sample_cosine=low_probe.raw_per_sample_cosine,
         cosine_map=low_probe.cosine_map,
     )

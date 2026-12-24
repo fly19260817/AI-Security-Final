@@ -12,6 +12,7 @@ dependencies = [
     "scipy",
     "scikit-learn",
     "torch",
+    "torchvision",
     "diffusers",
     "transformers",
     "pillow",
