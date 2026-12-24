@@ -1,16 +1,18 @@
 """Anisotropy diagnostic & paper figure reproduction suite (Figures 1, 2, 3 & t-sweep).
 
-Fixes Audit P1-05, P1-06, P1-07:
-  - Figure 1 reports Krylov Ritz eigenvalue approximations with latent_dim, arnoldi_iters,
-    score_scale_factor, scale-normalized variance/CV, and imaginary-part diagnostics.
-  - All JSON summaries record git provenance, prompt counts, and whether the full benchmark
-    prompt set was used.
+Implements Audit P0-2 & P1-06:
+  - Shared `run_id` directory isolating every run (encoding seed, model, timestep grid,
+    prompt content hash, mode, score_mode, dtype) so `.npz` and `.json` artifacts stay paired
+    and different seeds/prompts NEVER overwrite one another.
+  - Figure 1 distinguishes different prompts by prompt ID and reports Krylov Ritz spectrum
+    diagnostics (raw variance, scale-normalized variance/CV, score_scale_factor, imag/real).
+  - Strict atomic RFC-8259 JSON writes (`allow_nan=False`).
 """
 
 from __future__ import annotations
 
 import argparse
-import json
+import hashlib
 import sys
 from pathlib import Path
 from typing import List
@@ -24,9 +26,21 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from anisotropy_mem.config import MODEL_SPECS, OUTPUT_DIR, get_git_provenance, load_prompts
+from anisotropy_mem.config import (
+    MODEL_SPECS,
+    OUTPUT_DIR,
+    get_git_provenance,
+    load_prompts,
+    make_prompt_id,
+)
 from anisotropy_mem.evaluation import compute_kde_kl, summarize_binary_scores
 from anisotropy_mem.hessian import estimate_hessian_ritz_summary
+from anisotropy_mem.io_utils import (
+    allocate_unique_dir,
+    atomic_write_json,
+    canonical_hash,
+    ensure_non_overwriting_path,
+)
 from anisotropy_mem.metrics import probe_single_timestep
 from anisotropy_mem.pipeline import (
     encode_prompt_pair,
@@ -36,8 +50,15 @@ from anisotropy_mem.pipeline import (
 )
 
 
+def _prompt_list_sha256(prompts: List[str]) -> str:
+    h = hashlib.sha256()
+    for p in prompts:
+        h.update(p.encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
 def _save_diverging_heatmap(cos_map_2d: np.ndarray, out_path: Path, scale: int = 8) -> None:
-    """Render a [-1, 1] cosine similarity map as a blue-white-red PNG using pure NumPy + PIL."""
     v = np.clip(cos_map_2d, -1.0, 1.0)
     r = np.where(v >= 0, 255.0, 255.0 * (1.0 + v))
     g = 255.0 * (1.0 - np.abs(v))
@@ -49,11 +70,41 @@ def _save_diverging_heatmap(cos_map_2d: np.ndarray, out_path: Path, scale: int =
     im.save(out_path)
 
 
-def run_fig1(args, pipe, spec, pred_type: str, device: torch.device, out_dir: Path) -> None:
+def _prepare_run_dir(base_parent: Path, base_tag: str, run_name: str | None, allow_overwrite: bool) -> Path:
+    if run_name:
+        run_dir = base_parent / run_name
+        ensure_non_overwriting_path(run_dir, allow_overwrite=allow_overwrite)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return run_dir
+    return allocate_unique_dir(base_parent, base_tag)
+
+
+def run_fig1(args, pipe, spec, pred_type: str, device: torch.device, model_out_dir: Path) -> None:
     """Reproduce Paper Figure 1 via k-step Arnoldi Krylov Ritz approximation."""
     prompt = args.prompt or load_prompts(spec.mem_prompts, 1)[0]
+    prompt_id = make_prompt_id(prompt)
     pipe.scheduler.set_timesteps(args.num_inference_steps, device=device)
     timesteps = pipe.scheduler.timesteps
+
+    sig = canonical_hash(
+        {
+            "task": "fig1",
+            "model": spec.key,
+            "prompt_id": prompt_id,
+            "seed": args.seed,
+            "steps": args.num_inference_steps,
+            "stride": args.step_stride,
+            "k": args.arnoldi_iters,
+            "dtype": args.dtype,
+        },
+        length=8,
+    )
+    run_dir = _prepare_run_dir(
+        model_out_dir,
+        f"fig1_p{prompt_id}_k{args.arnoldi_iters}_s{args.step_stride}_seed{args.seed}_{sig}",
+        args.run_name,
+        args.allow_overwrite,
+    )
 
     latents = sample_initial_latents(pipe, num_images=1, seed=args.seed, device=device)
     uncond_emb, cond_emb = encode_prompt_pair(pipe, prompt, num_images_per_prompt=1, device=device)
@@ -91,20 +142,21 @@ def run_fig1(args, pipe, spec, pred_type: str, device: torch.device, out_dir: Pa
             guided = uc_pred + spec.default_guidance_scale * (c_pred - uc_pred)
             latents = pipe.scheduler.step(guided, t, latents, return_dict=False)[0]
 
-    out_path = out_dir / f"fig1_hessian_ritz_k{args.arnoldi_iters}_stride{args.step_stride}_seed{args.seed}.json"
+    out_path = run_dir / "fig1_hessian_ritz.json"
     payload = {
         "git": get_git_provenance(),
+        "run_id": run_dir.name,
         "approximation": "krylov_ritz_arnoldi",
         "note": "Ritz eigenvalue approximation from k Arnoldi iterations (k << latent_dim), not full Hessian spectrum.",
         "model": spec.key,
+        "prompt_id": prompt_id,
         "prompt": prompt,
         "seed": args.seed,
         "arnoldi_iters": args.arnoldi_iters,
         "step_stride": args.step_stride,
         "trajectory": records,
     }
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
+    atomic_write_json(out_path, payload)
     print(f"[DONE] Saved Figure 1 Krylov Ritz trajectory to {out_path}")
 
 
@@ -115,14 +167,37 @@ def run_timestep_sweep(
     pred_type: str,
     step_indices: List[int],
     device: torch.device,
-    out_dir: Path,
+    model_out_dir: Path,
     tag: str,
 ) -> None:
-    """Single-forward-pass-per-timestep sweep for Figure 2 or multi-timestep analysis."""
+    """Single-forward-pass-per-timestep sweep with shared run_id for NPZ and JSON."""
     mem_prompts = load_prompts(spec.mem_prompts, args.max_prompts)
     nmem_prompts = load_prompts(spec.nmem_prompts, args.max_prompts)
     pipe.scheduler.set_timesteps(args.num_inference_steps, device=device)
     timesteps = pipe.scheduler.timesteps
+    t_grid = [int(timesteps[s].item()) for s in step_indices]
+
+    sig = canonical_hash(
+        {
+            "task": tag,
+            "model": spec.key,
+            "seed": args.seed,
+            "step_indices": step_indices,
+            "t_grid": t_grid,
+            "mode": args.mode,
+            "score_mode": args.score_mode,
+            "dtype": args.dtype,
+            "mem_sha": _prompt_list_sha256(mem_prompts),
+            "nmem_sha": _prompt_list_sha256(nmem_prompts),
+        },
+        length=10,
+    )
+    run_dir = _prepare_run_dir(
+        model_out_dir,
+        f"{tag}_seed{args.seed}_n{len(mem_prompts)}x{len(nmem_prompts)}_{args.score_mode}_{sig}",
+        args.run_name,
+        args.allow_overwrite,
+    )
 
     uncond_emb, _ = encode_prompt_pair(pipe, "", num_images_per_prompt=1, device=device)
     results = []
@@ -165,23 +240,19 @@ def run_timestep_sweep(
         kl_norm = compute_kde_kl(mn, nn_, clip_max=args.clip_aniso if is_low_noise else None)
         kl_cos = compute_kde_kl(mc, nc, clip_max=None)
 
-        entry = {
+        npz_name = f"step{step_idx:02d}_t{t_val}_seed{args.seed}.npz"
+        np.savez(run_dir / npz_name, mem_norm=mn, nmem_norm=nn_, mem_cos=mc, nmem_cos=nc)
+
+        results.append({
             "step_idx": step_idx,
             "timestep": t_val,
+            "npz_file": npz_name,
             "norm_stats": norm_stats,
             "cosine_stats": cos_stats,
             "posthoc_diagnostic_flipped_cos_auc": posthoc_flipped_cos_auc,
             "norm_kde_kl": kl_norm,
             "cosine_kde_kl": kl_cos,
-        }
-        results.append(entry)
-        np.savez(
-            out_dir / f"{tag}_n{len(mn)}x{len(nn_)}_step{step_idx:02d}_t{t_val}_{args.score_mode}.npz",
-            mem_norm=mn,
-            nmem_norm=nn_,
-            mem_cos=mc,
-            nmem_cos=nc,
-        )
+        })
         print(
             f"[step={step_idx:2d}, t={t_val:3d}] "
             f"Norm AUC={norm_stats['auc']:.4f} (KL={kl_norm['kl_mem_vs_nmem']:.3f}) | "
@@ -189,42 +260,64 @@ def run_timestep_sweep(
             flush=True,
         )
 
-    out_json = out_dir / f"{tag}_n{len(mem_prompts)}x{len(nmem_prompts)}_{args.score_mode}_seed{args.seed}.json"
-    with open(out_json, "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "git": get_git_provenance(),
-                "model": spec.key,
-                "prediction_type": pred_type,
-                "score_mode": args.score_mode,
-                "seed": args.seed,
-                "n_mem_prompts": len(mem_prompts),
-                "n_nmem_prompts": len(nmem_prompts),
-                "is_full_benchmark_set": (
-                    len(mem_prompts) == spec.expected_mem_count and len(nmem_prompts) == spec.expected_nmem_count
-                ),
-                "results": results,
-            },
-            f,
-            indent=2,
-        )
-    print(f"[DONE] Saved {tag} summary to {out_json}")
+    out_json = run_dir / "summary.json"
+    atomic_write_json(
+        out_json,
+        {
+            "git": get_git_provenance(),
+            "run_id": run_dir.name,
+            "task": tag,
+            "model": spec.key,
+            "prediction_type": pred_type,
+            "mode": args.mode,
+            "score_mode": args.score_mode,
+            "dtype": args.dtype,
+            "seed": args.seed,
+            "step_indices": step_indices,
+            "timestep_grid": t_grid,
+            "n_mem_prompts": len(mem_prompts),
+            "n_nmem_prompts": len(nmem_prompts),
+            "prompt_count_matches_reference": (
+                len(mem_prompts) == spec.expected_mem_count and len(nmem_prompts) == spec.expected_nmem_count
+            ),
+            "results": results,
+        },
+    )
+    print(f"[DONE] Saved isolated {tag} run (NPZ + summary.json) to {run_dir}")
 
 
-def run_fig3(args, pipe, spec, pred_type: str, device: torch.device, out_dir: Path) -> None:
-    """Reproduce Paper Figure 3: spatial cosine alignment heatmaps for mem vs nmem prompts."""
+def run_fig3(args, pipe, spec, pred_type: str, device: torch.device, model_out_dir: Path) -> None:
+    """Reproduce Paper Figure 3: spatial cosine alignment heatmaps."""
     mem_prompts = load_prompts(spec.mem_prompts, args.num_examples)
     nmem_prompts = load_prompts(spec.nmem_prompts, args.num_examples)
     pipe.scheduler.set_timesteps(args.num_inference_steps, device=device)
     t_low = pipe.scheduler.timesteps[spec.t_low_idx]
     uncond_emb, _ = encode_prompt_pair(pipe, "", num_images_per_prompt=1, device=device)
 
-    fig3_dir = out_dir / f"fig3_heatmaps_{args.score_mode}_seed{args.seed}"
-    fig3_dir.mkdir(parents=True, exist_ok=True)
-    meta = []
+    sig = canonical_hash(
+        {
+            "task": "fig3",
+            "model": spec.key,
+            "seed": args.seed,
+            "t_low": int(t_low.item()),
+            "mode": args.mode,
+            "score_mode": args.score_mode,
+            "mem_sha": _prompt_list_sha256(mem_prompts),
+            "nmem_sha": _prompt_list_sha256(nmem_prompts),
+        },
+        length=8,
+    )
+    fig3_dir = _prepare_run_dir(
+        model_out_dir,
+        f"fig3_seed{args.seed}_{args.score_mode}_{sig}",
+        args.run_name,
+        args.allow_overwrite,
+    )
 
+    meta = []
     for split, prompts in (("mem", mem_prompts), ("nmem", nmem_prompts)):
         for i, prompt in enumerate(prompts):
+            sid = make_prompt_id(prompt)
             latents = sample_initial_latents(pipe, num_images=1, seed=args.seed, device=device)
             _, cond_emb = encode_prompt_pair(pipe, prompt, num_images_per_prompt=1, device=device)
             with torch.no_grad():
@@ -241,8 +334,8 @@ def run_fig3(args, pipe, spec, pred_type: str, device: torch.device, out_dir: Pa
                     return_maps=True,
                 )
             cos_2d = probe.cosine_map[0].cpu().numpy()
-            png_path = fig3_dir / f"{split}_{i:02d}_t{int(t_low.item())}.png"
-            npz_path = fig3_dir / f"{split}_{i:02d}_t{int(t_low.item())}.npz"
+            png_path = fig3_dir / f"{split}_{sid}_t{int(t_low.item())}.png"
+            npz_path = fig3_dir / f"{split}_{sid}_t{int(t_low.item())}.npz"
             _save_diverging_heatmap(cos_2d, png_path)
             np.savez(
                 npz_path,
@@ -253,19 +346,19 @@ def run_fig3(args, pipe, spec, pred_type: str, device: torch.device, out_dir: Pa
             meta.append({
                 "split": split,
                 "index": i,
+                "sample_id": sid,
                 "prompt": prompt,
                 "mean_cosine": float(cos_2d.mean()),
-                "png": str(png_path),
-                "npz": str(npz_path),
+                "png": png_path.name,
+                "npz": npz_path.name,
             })
-            print(f"  [{split}_{i:02d}] mean_cos={cos_2d.mean():+.4f} -> {png_path.name}", flush=True)
+            print(f"  [{split}_{sid}] mean_cos={cos_2d.mean():+.4f} -> {png_path.name}", flush=True)
 
-    with open(fig3_dir / "fig3_metadata.json", "w", encoding="utf-8") as f:
-        json.dump({"git": get_git_provenance(), "examples": meta}, f, indent=2)
+    atomic_write_json(fig3_dir / "fig3_metadata.json", {"git": get_git_provenance(), "run_id": fig3_dir.name, "examples": meta})
     print(f"[DONE] Saved Figure 3 spatial heatmaps to {fig3_dir}")
 
 
-def main() -> None:
+def main() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Analyze isotropy/anisotropy (Paper Figures 1, 2, 3 & t-sweep).")
     parser.add_argument("--task", choices=["fig1", "fig2", "fig3", "sweep"], default="fig2")
     parser.add_argument("--model", choices=list(MODEL_SPECS.keys()), default="sd14")
@@ -277,10 +370,12 @@ def main() -> None:
     parser.add_argument("--step_stride", type=int, default=5, help="Timestep stride for fig1 Hessian estimation.")
     parser.add_argument("--arnoldi_iters", type=int, default=12, help="Krylov iterations for fig1 Arnoldi.")
     parser.add_argument("--sweep_steps", type=int, nargs="+", default=[0, 10, 25, 40, 47, 48, 49])
-    parser.add_argument("--clip_aniso", type=float, default=None, help="Optional upper clip for low-noise norm KDE (e.g. 2.0 when probing raw eps).")
+    parser.add_argument("--clip_aniso", type=float, default=None)
     parser.add_argument("--mode", choices=["x,c|x", "x,x|c", "x|c,c|x"], default="x,c|x")
     parser.add_argument("--score_mode", choices=["exact", "raw_pred", "upstream_pipe"], default="exact")
     parser.add_argument("--dtype", choices=["bfloat16", "float16", "float32"], default="bfloat16")
+    parser.add_argument("--run_name", type=str, default=None)
+    parser.add_argument("--allow_overwrite", action="store_true")
     parser.add_argument("--output_dir", type=Path, default=OUTPUT_DIR / "analysis")
     return parser.parse_args()
 

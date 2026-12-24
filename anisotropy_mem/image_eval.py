@@ -147,3 +147,29 @@ def evaluate_sscd_similarity(
     sim_matrix = ref_feat @ gen_feat.T  # (n_ref, n_gen)
     max_per_gen = sim_matrix.max(dim=0).values.cpu().tolist()
     return [max_per_gen] if isinstance(max_per_gen, float) else max_per_gen
+
+
+@torch.no_grad()
+def evaluate_sscd_paired_direct(
+    orig_images: List[Image.Image],
+    miti_images: List[Image.Image],
+    sscd_model,
+    tf: transforms.Compose,
+    device: torch.device,
+) -> List[float]:
+    """Compute direct 1-to-1 SSCD cosine similarity between matched (orig_j, miti_j) pairs.
+
+    Never searches across other generation indices.
+    """
+    if len(orig_images) != len(miti_images):
+        raise ValueError(
+            f"Direct paired SSCD requires equal lengths, got orig={len(orig_images)}, miti={len(miti_images)}."
+        )
+    if not orig_images:
+        return []
+    orig_batch = torch.stack([tf(im.convert("RGB")) for im in orig_images]).to(device=device, dtype=torch.float32)
+    miti_batch = torch.stack([tf(im.convert("RGB")) for im in miti_images]).to(device=device, dtype=torch.float32)
+    orig_feat = F.normalize(sscd_model(orig_batch).float(), dim=1, p=2)
+    miti_feat = F.normalize(sscd_model(miti_batch).float(), dim=1, p=2)
+    sims = (orig_feat * miti_feat).sum(dim=1).cpu().tolist()
+    return [sims] if isinstance(sims, float) else sims

@@ -1,20 +1,21 @@
 """Run inference-time memorization mitigation (Paper Section 4.3, Eq. 15, Table 6).
 
-Fixes Audit P0-03, P1-04, P1-05:
-  - Assigns deterministic `sample_id` (SHA-1 prefix of prompt) to each record for stable GT matching.
-  - Isolates output directories by full configuration hash (or explicit `--run_name`) so CLI overrides
-    never silently overwrite prior runs, and records `git` provenance + prompt SHA-256.
-  - Records exact `num_updates`, `num_evals`, `stop_reason`, and post-update `final_loss` from
-    `optimize_prompt_embedding`.
+Implements Audit P0-2 & P0-3:
+  - Saves explicit `(sample_id, seed, generation_index, relative_path)` entries in
+    `orig_generations` and `miti_generations` for strict downstream pairing.
+  - Isolates output directories by full configuration hash (including `skip_orig`, prompt
+    content SHA-256, hyperparams, dtype, score_mode, l2_reg) and refuses overwriting explicit
+    `--run_name` unless `--allow_overwrite` is passed.
+  - Uses `.incomplete` marker removed only after atomic `metadata.json` (`status="completed"`).
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import sys
 from pathlib import Path
+from typing import List
 
 import torch
 from tqdm import tqdm
@@ -27,10 +28,15 @@ from anisotropy_mem.config import (
     MITIGATION_PRESETS,
     MODEL_SPECS,
     OUTPUT_DIR,
-    file_sha256,
     get_git_provenance,
     load_prompts,
     make_prompt_id,
+)
+from anisotropy_mem.io_utils import (
+    allocate_unique_dir,
+    atomic_write_json,
+    canonical_hash,
+    ensure_non_overwriting_path,
 )
 from anisotropy_mem.mitigation import optimize_prompt_embedding
 from anisotropy_mem.pipeline import (
@@ -39,6 +45,14 @@ from anisotropy_mem.pipeline import (
     load_sd_pipeline,
     sample_initial_latents,
 )
+
+
+def _prompt_list_sha256(prompts: List[str]) -> str:
+    h = hashlib.sha256()
+    for p in prompts:
+        h.update(p.encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
 
 
 def parse_args() -> argparse.Namespace:
@@ -59,11 +73,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gamma_2", type=float, default=None)
     parser.add_argument("--mode", choices=["x,c|x", "x,x|c", "x|c,c|x"], default="x,c|x")
     parser.add_argument("--score_mode", choices=["exact", "raw_pred", "upstream_pipe"], default="exact")
-    parser.add_argument("--l2_reg", type=float, default=0.0, help="Optional semantic anchor L2 regularization on non-BOS embedding shift.")
+    parser.add_argument("--l2_reg", type=float, default=0.0, help="Optional semantic anchor L2 regularization.")
     parser.add_argument("--no_freeze_bos", action="store_true", help="Do not freeze BOS token 0 during optimization.")
     parser.add_argument("--dtype", choices=["bfloat16", "float16", "float32"], default="bfloat16")
     parser.add_argument("--skip_orig", action="store_true")
-    parser.add_argument("--run_name", type=str, default=None, help="Optional explicit run subdirectory name.")
+    parser.add_argument("--run_name", type=str, default=None)
+    parser.add_argument("--allow_overwrite", action="store_true")
     parser.add_argument("--output_dir", type=Path, default=OUTPUT_DIR / "mitigation")
     return parser.parse_args()
 
@@ -83,25 +98,22 @@ def main() -> None:
     gamma_1 = spec.paper_gamma_1 if args.gamma_1 is None else args.gamma_1
     gamma_2 = spec.paper_gamma_2 if args.gamma_2 is None else args.gamma_2
 
-    prompts_source: str
     if args.prompt is not None:
         prompts = [args.prompt]
         prompts_source = "inline"
-        prompts_sha = hashlib.sha256(args.prompt.encode("utf-8")).hexdigest()[:16]
     elif args.prompts_file is not None:
         prompts = load_prompts(args.prompts_file, args.max_prompts)
         prompts_source = str(args.prompts_file)
-        prompts_sha = file_sha256(args.prompts_file)
     else:
         prompts = load_prompts(spec.mem_prompts, args.max_prompts)
         prompts_source = str(spec.mem_prompts)
-        prompts_sha = file_sha256(spec.mem_prompts)
+    prompts_content_sha = _prompt_list_sha256(prompts)
 
     dtype = getattr(torch, args.dtype)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
         f"[INFO] Loading {spec.key} for mitigation (cfg={args.config_id}, lr={lr}, max_iters={max_iters}, "
-        f"target_loss={target_loss}, gamma_1={gamma_1}, gamma_2={gamma_2}, n_prompts={len(prompts)})",
+        f"target_loss={target_loss}, skip_orig={args.skip_orig}, n_prompts={len(prompts)})",
         flush=True,
     )
     pipe = load_sd_pipeline(spec, dtype=dtype, device=device, freeze_params=True)
@@ -127,20 +139,24 @@ def main() -> None:
         "score_mode": args.score_mode,
         "freeze_bos": not args.no_freeze_bos,
         "l2_reg": args.l2_reg,
+        "skip_orig": args.skip_orig,
         "dtype": args.dtype,
         "seed": args.seed,
         "prediction_type": pred_type,
     }
 
     if args.run_name:
-        run_tag = args.run_name
+        run_dir = args.output_dir / args.run_name
+        ensure_non_overwriting_path(run_dir, allow_overwrite=args.allow_overwrite)
+        run_dir.mkdir(parents=True, exist_ok=True)
     else:
-        cfg_sig = hashlib.sha1(
-            json.dumps({"hp": hyperparams, "prompts_sha": prompts_sha, "n": len(prompts)}, sort_keys=True).encode("utf-8")
-        ).hexdigest()[:8]
-        run_tag = f"{spec.key}_cfg{args.config_id}_seed{args.seed}_{args.score_mode}_{args.dtype}_{cfg_sig}"
+        cfg_sig = canonical_hash({"hp": hyperparams, "prompts_sha": prompts_content_sha}, length=10)
+        base_tag = f"{spec.key}_cfg{args.config_id}_seed{args.seed}_{args.score_mode}_{args.dtype}_{cfg_sig}"
+        run_dir = allocate_unique_dir(args.output_dir, base_tag)
 
-    run_dir = args.output_dir / run_tag
+    incomplete_marker = run_dir / ".incomplete"
+    incomplete_marker.write_text("mitigation_in_progress\n", encoding="utf-8")
+
     orig_dir = run_dir / "orig"
     miti_dir = run_dir / "miti"
     if not args.skip_orig:
@@ -153,6 +169,7 @@ def main() -> None:
         latents_init = sample_initial_latents(pipe, num_images=gen_num, seed=args.seed, device=device)
         uncond_embeds, cond_embeds = encode_prompt_pair(pipe, prompt, num_images_per_prompt=gen_num, device=device)
 
+        orig_gens = []
         orig_files = []
         if not args.skip_orig:
             with torch.no_grad():
@@ -164,9 +181,10 @@ def main() -> None:
                     guidance_scale=guidance_scale,
                 ).images
             for j, im in enumerate(orig_imgs):
-                p = orig_dir / f"{sample_id}_{j}.png"
-                im.save(p)
-                orig_files.append(str(p))
+                rel = f"orig/{sample_id}_{j}.png"
+                im.save(run_dir / rel)
+                orig_gens.append({"generation_index": j, "path": rel})
+                orig_files.append(str(run_dir / rel))
 
         pipe.scheduler.set_timesteps(num_steps, device=device)
         miti_res = optimize_prompt_embedding(
@@ -188,6 +206,7 @@ def main() -> None:
             l2_reg=args.l2_reg,
         )
 
+        miti_gens = []
         miti_files = []
         with torch.no_grad():
             miti_imgs = pipe(
@@ -198,32 +217,39 @@ def main() -> None:
                 guidance_scale=guidance_scale,
             ).images
         for j, im in enumerate(miti_imgs):
-            p = miti_dir / f"{sample_id}_{j}.png"
-            im.save(p)
-            miti_files.append(str(p))
+            rel = f"miti/{sample_id}_{j}.png"
+            im.save(run_dir / rel)
+            miti_gens.append({"generation_index": j, "path": rel})
+            miti_files.append(str(run_dir / rel))
 
         records.append({
             "index": idx,
             "sample_id": sample_id,
+            "seed": args.seed,
             "prompt": prompt,
+            "orig_generations": orig_gens,
+            "miti_generations": miti_gens,
             "orig_images": orig_files,
             "miti_images": miti_files,
             **miti_res.to_metadata_dict(),
         })
 
     meta = {
+        "schema_version": 2,
+        "status": "completed",
         "git": get_git_provenance(),
+        "device": str(device),
         "model": spec.key,
         "config_id": args.config_id,
         "prompts_source": prompts_source,
-        "prompts_sha256": prompts_sha,
+        "prompts_content_sha256": prompts_content_sha,
         "n_prompts": len(prompts),
         "hyperparams": hyperparams,
         "records": records,
     }
     meta_path = run_dir / "metadata.json"
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(meta, f, indent=2, ensure_ascii=False)
+    atomic_write_json(meta_path, meta)
+    incomplete_marker.unlink(missing_ok=True)
     print(f"[DONE] Saved {len(records)} mitigated prompts to {meta_path}", flush=True)
 
 

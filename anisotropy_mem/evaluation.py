@@ -1,24 +1,21 @@
 """Statistical evaluation utilities with explicit strict-FPR and upstream-compatible ROC rules.
 
-Fixes Audit P0-01:
-  - Always distinguishes:
-      1. `strict` (`FPR <= target_fpr`): maximum TPR that strictly respects the false-positive bound,
-         reporting exact `fp`, `n_neg`, `actual_fpr`, and `threshold`.
-      2. `upstream` (`sklearn.metrics.roc_curve(..., drop_intermediate=True)` + `np.argmin(|fpr - target|)`):
-         exact reproduction of upstream `memorization-anisotropy/detect_eval.py`, also reporting
-         actual `fp`, `n_neg`, `actual_fpr`, and `threshold` so any FPR overshoot is transparent.
-  - Primary summary keys (`tpr_1fpr`, `tpr_3fpr`) use the strict FPR-bounded operating point,
-    while `upstream_tpr_1fpr`, `upstream_tpr_3fpr`, and `operating_points` are reported alongside.
+Supports strict RFC-8259 JSON serialization:
+  - ROC operating points with threshold = +inf (no positive predictions) serialize as
+    `{"threshold": null, "predict_none": true}` without altering the operating-point algorithm.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import math
+from dataclasses import dataclass
 from typing import Dict, Iterable, Optional, Tuple
 
 import numpy as np
 from scipy.optimize import minimize
 from scipy.stats import entropy, gaussian_kde, rankdata
+
+METRIC_RULE_VERSION = "roc_v2_strict_and_upstream"
 
 
 @dataclass(frozen=True)
@@ -34,15 +31,30 @@ class OperatingPoint:
     n_neg: int
     n_pos: int
     threshold: float
+    predict_none: bool = False
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        is_none_pred = self.predict_none or not math.isfinite(self.threshold)
+        return {
+            "target_fpr": float(self.target_fpr),
+            "rule": self.rule,
+            "tpr": float(self.tpr),
+            "actual_fpr": float(self.actual_fpr),
+            "fp": int(self.fp),
+            "tp": int(self.tp),
+            "n_neg": int(self.n_neg),
+            "n_pos": int(self.n_pos),
+            "threshold": None if is_none_pred else float(self.threshold),
+            "predict_none": bool(is_none_pred),
+        }
 
 
 def roc_auc_score_np(labels: np.ndarray, scores: np.ndarray) -> float:
     """Exact ROC AUC via rank-based Mann-Whitney U statistic (tie-aware)."""
     y = np.asarray(labels, dtype=np.int64)
     s = np.asarray(scores, dtype=np.float64)
+    if not np.all(np.isfinite(s)):
+        raise ValueError("Non-finite scores passed to roc_auc_score_np.")
     pos = y == 1
     n_pos = int(pos.sum())
     n_neg = int(len(y) - n_pos)
@@ -61,6 +73,8 @@ def roc_curve_np(
     """Compute (fpr, tpr, thresholds) matching sklearn.metrics.roc_curve conventions."""
     y = np.asarray(labels, dtype=np.int64)
     s = np.asarray(scores, dtype=np.float64)
+    if not np.all(np.isfinite(s)):
+        raise ValueError("Non-finite scores passed to roc_curve_np.")
     desc = np.argsort(s, kind="mergesort")[::-1]
     s_sorted = s[desc]
     y_sorted = y[desc]
@@ -73,7 +87,6 @@ def roc_curve_np(
     thresholds = s_sorted[threshold_idxs]
 
     if drop_intermediate and len(fps) > 2:
-        # Matches sklearn.metrics._ranking.roc_curve intermediate point pruning
         optimal_idxs = np.where(
             np.r_[True, np.logical_or(np.diff(fps, 2), np.diff(tps, 2)), True]
         )[0]
@@ -114,8 +127,6 @@ def evaluate_operating_point(
         valid = np.where(fpr <= t + 1e-12)[0]
         idx = int(valid[-1]) if len(valid) > 0 else 0
     elif rule == "upstream_argmin":
-        # Exact reproduction of memorization-anisotropy/detect_eval.py:
-        # sklearn.metrics.roc_curve (drop_intermediate=True) + np.argmin(np.abs(fpr - target))
         fpr, tpr, thresholds = roc_curve_np(y, s, drop_intermediate=True)
         idx = int(np.argmin(np.abs(fpr - t)))
     else:
@@ -126,6 +137,7 @@ def evaluate_operating_point(
     fp = int(round(actual_fpr * n_neg))
     tp = int(round(actual_tpr * n_pos))
     thresh = float(thresholds[idx])
+    predict_none = not math.isfinite(thresh)
     return OperatingPoint(
         target_fpr=t,
         rule=rule,
@@ -136,6 +148,7 @@ def evaluate_operating_point(
         n_neg=n_neg,
         n_pos=n_pos,
         threshold=thresh,
+        predict_none=predict_none,
     )
 
 
@@ -166,6 +179,7 @@ def summarize_binary_scores(
     auc = roc_auc_score_np(labels, scores)
 
     summary: Dict[str, object] = {
+        "metric_rule_version": METRIC_RULE_VERSION,
         "auc": auc,
         "n_pos": int(len(mem)),
         "n_neg": int(len(nmem)),
@@ -190,11 +204,7 @@ def fit_logistic_gammas(
     labels: np.ndarray,
     reg_c: float = 1.0,
 ) -> Tuple[float, float, float]:
-    """Fit L2-regularized Logistic Regression on (cosine, norm) -> (gamma_1, gamma_2, bias).
-
-    Standardizes features during optimization for stable L-BFGS convergence, then maps
-    weights back to raw feature units and scales so |gamma_2| = 1.0.
-    """
+    """Fit L2-regularized Logistic Regression on (cosine, norm) -> (gamma_1, gamma_2, bias)."""
     X_raw = np.column_stack(
         [np.asarray(cos_scores, dtype=np.float64), np.asarray(norm_scores, dtype=np.float64)]
     )
