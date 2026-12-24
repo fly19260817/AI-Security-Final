@@ -1,0 +1,204 @@
+"""Run inference-time memorization mitigation (Paper Section 4.3, Eq. 15, Table 6).
+
+Examples:
+  python scripts/run_mitigation.py --model sd14 --config_id 1 --prompts_file memorization-anisotropy/prompts/sample_mitigation.txt
+  python scripts/run_mitigation.py --model sd20 --config_id 2 --max_prompts 10
+  python scripts/run_mitigation.py --model sd14 --config_id 1 --prompt "If Barbie Were The Face of The World's Most Famous Paintings" --l2_reg 0.1
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import torch
+from tqdm import tqdm
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from anisotropy_mem.config import (
+    MITIGATION_PRESETS,
+    MODEL_SPECS,
+    OUTPUT_DIR,
+    load_prompts,
+)
+from anisotropy_mem.mitigation import optimize_prompt_embedding
+from anisotropy_mem.pipeline import (
+    encode_prompt_pair,
+    get_prediction_type,
+    load_sd_pipeline,
+    sample_initial_latents,
+)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Inference-time mitigation via Eq. (15) prompt embedding optimization.")
+    parser.add_argument("--model", choices=list(MODEL_SPECS.keys()), default="sd14")
+    parser.add_argument("--config_id", type=int, default=1, choices=[1, 2, 3, 4, 5], help="Preset from Paper Table 6.")
+    parser.add_argument("--prompts_file", type=Path, default=None)
+    parser.add_argument("--prompt", type=str, default=None, help="Run a single prompt directly.")
+    parser.add_argument("--max_prompts", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--gen_num", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--max_iters", type=int, default=None)
+    parser.add_argument("--target_loss", type=float, default=None)
+    parser.add_argument("--num_inference_steps", type=int, default=None)
+    parser.add_argument("--guidance_scale", type=float, default=None)
+    parser.add_argument("--gamma_1", type=float, default=None)
+    parser.add_argument("--gamma_2", type=float, default=None)
+    parser.add_argument("--use_paper_gammas", action="store_true")
+    parser.add_argument("--mode", choices=["x,c|x", "x,x|c", "x|c,c|x"], default="x,c|x")
+    parser.add_argument("--score_mode", choices=["exact", "raw_pred"], default="exact")
+    parser.add_argument("--l2_reg", type=float, default=0.0, help="Optional semantic anchor L2 regularization on prompt embedding shift.")
+    parser.add_argument("--no_freeze_bos", action="store_true", help="Do not freeze BOS token 0 during optimization.")
+    parser.add_argument("--dtype", choices=["bfloat16", "float16", "float32"], default="bfloat16")
+    parser.add_argument("--skip_orig", action="store_true")
+    parser.add_argument("--output_dir", type=Path, default=OUTPUT_DIR / "mitigation")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    spec = MODEL_SPECS[args.model]
+    preset_key = "sd20" if args.model == "sd20" else "sd14"
+    preset = next(p for p in MITIGATION_PRESETS[preset_key] if p["config_id"] == args.config_id)
+
+    gen_num = preset["num_images"] if args.gen_num is None else args.gen_num
+    lr = preset["lr"] if args.lr is None else args.lr
+    max_iters = preset["max_iters"] if args.max_iters is None else args.max_iters
+    target_loss = preset["target_loss"] if args.target_loss is None else args.target_loss
+    num_steps = preset["num_steps"] if args.num_inference_steps is None else args.num_inference_steps
+    guidance_scale = preset["guidance_scale"] if args.guidance_scale is None else args.guidance_scale
+
+    default_g1 = spec.paper_gamma_1 if args.use_paper_gammas else spec.gamma_1
+    default_g2 = spec.paper_gamma_2 if args.use_paper_gammas else spec.gamma_2
+    gamma_1 = default_g1 if args.gamma_1 is None else args.gamma_1
+    gamma_2 = default_g2 if args.gamma_2 is None else args.gamma_2
+
+    if args.prompt is not None:
+        prompts = [args.prompt]
+    elif args.prompts_file is not None:
+        prompts = load_prompts(args.prompts_file, args.max_prompts)
+    else:
+        prompts = load_prompts(spec.mem_prompts, args.max_prompts)
+
+    dtype = getattr(torch, args.dtype)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[INFO] Loading {spec.key} for mitigation (cfg={args.config_id}, lr={lr}, max_iters={max_iters}, target_loss={target_loss})", flush=True)
+    pipe = load_sd_pipeline(spec, dtype=dtype, device=device, freeze_params=True)
+    pred_type = get_prediction_type(pipe, spec)
+
+    pipe.scheduler.set_timesteps(num_steps, device=device)
+    timesteps = pipe.scheduler.timesteps
+    t_high = timesteps[spec.t_high_idx]
+    t_low = timesteps[spec.t_low_idx]
+
+    run_tag = f"{spec.key}_cfg{args.config_id}_seed{args.seed}"
+    if args.l2_reg > 0:
+        run_tag += f"_l2reg{args.l2_reg:g}"
+    run_dir = args.output_dir / run_tag
+    orig_dir = run_dir / "orig"
+    miti_dir = run_dir / "miti"
+    if not args.skip_orig:
+        orig_dir.mkdir(parents=True, exist_ok=True)
+    miti_dir.mkdir(parents=True, exist_ok=True)
+
+    records = []
+    for idx, prompt in enumerate(tqdm(prompts, desc=f"Mitigate {spec.key} cfg{args.config_id}")):
+        latents_init = sample_initial_latents(pipe, num_images=gen_num, seed=args.seed, device=device)
+        uncond_embeds, cond_embeds = encode_prompt_pair(pipe, prompt, num_images_per_prompt=gen_num, device=device)
+
+        orig_files = []
+        if not args.skip_orig:
+            with torch.no_grad():
+                orig_imgs = pipe(
+                    prompt_embeds=cond_embeds,
+                    negative_prompt_embeds=uncond_embeds,
+                    latents=latents_init.clone(),
+                    num_inference_steps=num_steps,
+                    guidance_scale=guidance_scale,
+                ).images
+            for j, im in enumerate(orig_imgs):
+                p = orig_dir / f"{idx:04d}_{j}.png"
+                im.save(p)
+                orig_files.append(str(p))
+
+        # Reset scheduler timesteps after pipe() call before optimization
+        pipe.scheduler.set_timesteps(num_steps, device=device)
+        miti_res = optimize_prompt_embedding(
+            pipe=pipe,
+            latents_init=latents_init,
+            uncond_embeds=uncond_embeds,
+            cond_embeds_init=cond_embeds,
+            t_high=t_high,
+            t_low=t_low,
+            prediction_type=pred_type,
+            gamma_1=gamma_1,
+            gamma_2=gamma_2,
+            mode=args.mode,
+            score_mode=args.score_mode,
+            lr=lr,
+            max_iters=max_iters,
+            target_loss=target_loss,
+            freeze_bos=not args.no_freeze_bos,
+            l2_reg=args.l2_reg,
+        )
+
+        miti_files = []
+        with torch.no_grad():
+            miti_imgs = pipe(
+                prompt_embeds=miti_res.optimized_cond_embeds,
+                negative_prompt_embeds=uncond_embeds,
+                latents=latents_init.clone(),
+                num_inference_steps=num_steps,
+                guidance_scale=guidance_scale,
+            ).images
+        for j, im in enumerate(miti_imgs):
+            p = miti_dir / f"{idx:04d}_{j}.png"
+            im.save(p)
+            miti_files.append(str(p))
+
+        records.append({
+            "index": idx,
+            "prompt": prompt,
+            "orig_images": orig_files,
+            "miti_images": miti_files,
+            **miti_res.to_metadata_dict(),
+        })
+
+    meta = {
+        "model": spec.key,
+        "config_id": args.config_id,
+        "hyperparams": {
+            "gen_num": gen_num,
+            "lr": lr,
+            "max_iters": max_iters,
+            "target_loss": target_loss,
+            "num_inference_steps": num_steps,
+            "guidance_scale": guidance_scale,
+            "t_high": int(t_high.item()),
+            "t_low": int(t_low.item()),
+            "gamma_1": gamma_1,
+            "gamma_2": gamma_2,
+            "mode": args.mode,
+            "score_mode": args.score_mode,
+            "freeze_bos": not args.no_freeze_bos,
+            "l2_reg": args.l2_reg,
+            "seed": args.seed,
+            "prediction_type": pred_type,
+        },
+        "records": records,
+    }
+    meta_path = run_dir / "metadata.json"
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+    print(f"[DONE] Saved {len(records)} mitigated prompts to {meta_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

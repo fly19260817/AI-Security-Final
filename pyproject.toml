@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anisotropy-mem"
+version = "0.1.0"
+description = "Reproduction and research framework for 'Detecting and Mitigating Memorization in Diffusion Models through Anisotropy of the Log-Probability' (ICLR 2026, arXiv:2601.20642)"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "torch",
+    "diffusers",
+    "transformers",
+    "pillow",
+    "tqdm",
+]
+
+[tool.setuptools.packages.find]
+include = ["anisotropy_mem*"]

@@ -1,0 +1,28 @@
+# Model weights (downloaded via scripts/download_weights.py)
+weights/
+*.safetensors
+*.ckpt
+*.bin
+*.pt
+*.pth
+*.onnx
+*.part
+
+# Experiment outputs & cache
+outputs/
+det_outputs/
+*.npz
+
+# Cloned upstream reference repository
+memorization-anisotropy/
+
+# Python / build / OS
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+.env
+.DS_Store
+Thumbs.db
