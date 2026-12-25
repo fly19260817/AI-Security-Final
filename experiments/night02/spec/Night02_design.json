@@ -1,0 +1,209 @@
+{
+  "version": "night02_v1",
+  "night01": "outputs/night01/20261224T170000Z",
+  "jobs_sha256": "9cdc976aa0ea834bf5aad9d24f41d07aa4c27d091ed6f92c129dba3d2609494c",
+  "blocks": 16,
+  "seed_first": 24001,
+  "seed_last": 24032,
+  "rotations": 8,
+  "primary": [
+    "sd20",
+    "H2L0",
+    "H1L1",
+    "strict_tpr_1pct"
+  ],
+  "secondary": [
+    [
+      "sd20",
+      "H4L0",
+      "H2L2"
+    ],
+    [
+      "sd20",
+      "H8L0",
+      "H4L4"
+    ],
+    [
+      "sd14",
+      "H2L0",
+      "H1L1"
+    ],
+    [
+      "sd14",
+      "H4L0",
+      "H2L2"
+    ],
+    [
+      "sd14",
+      "H8L0",
+      "H4L4"
+    ]
+  ],
+  "gamma": {
+    "sd14": 2.0,
+    "sd20": 0.1
+  },
+  "fpr": [
+    0.002,
+    0.006,
+    0.008,
+    0.01,
+    0.012,
+    0.02,
+    0.05
+  ],
+  "matrix": [
+    {
+      "id": "H1L0",
+      "budget": 1,
+      "high": 1,
+      "low": 0,
+      "aggregation": "mean",
+      "role": "norm"
+    },
+    {
+      "id": "H2L0",
+      "budget": 2,
+      "high": 2,
+      "low": 0,
+      "aggregation": "mean",
+      "role": "norm"
+    },
+    {
+      "id": "H1L1",
+      "budget": 2,
+      "high": 1,
+      "low": 1,
+      "aggregation": "mean",
+      "role": "paper"
+    },
+    {
+      "id": "H4L0",
+      "budget": 4,
+      "high": 4,
+      "low": 0,
+      "aggregation": "mean",
+      "role": "norm"
+    },
+    {
+      "id": "H3L1",
+      "budget": 4,
+      "high": 3,
+      "low": 1,
+      "aggregation": "mean",
+      "role": "asymmetric"
+    },
+    {
+      "id": "H2L2",
+      "budget": 4,
+      "high": 2,
+      "low": 2,
+      "aggregation": "mean",
+      "role": "paper"
+    },
+    {
+      "id": "H8L0",
+      "budget": 8,
+      "high": 8,
+      "low": 0,
+      "aggregation": "mean",
+      "role": "norm"
+    },
+    {
+      "id": "H7L1",
+      "budget": 8,
+      "high": 7,
+      "low": 1,
+      "aggregation": "mean",
+      "role": "asymmetric"
+    },
+    {
+      "id": "H6L2",
+      "budget": 8,
+      "high": 6,
+      "low": 2,
+      "aggregation": "mean",
+      "role": "asymmetric"
+    },
+    {
+      "id": "H5L3",
+      "budget": 8,
+      "high": 5,
+      "low": 3,
+      "aggregation": "mean",
+      "role": "asymmetric"
+    },
+    {
+      "id": "H4L4",
+      "budget": 8,
+      "high": 4,
+      "low": 4,
+      "aggregation": "mean",
+      "role": "paper"
+    },
+    {
+      "id": "H4L0_median",
+      "budget": 4,
+      "high": 4,
+      "low": 0,
+      "aggregation": "median",
+      "role": "robust"
+    },
+    {
+      "id": "H4L0_mean_minus_half_sd",
+      "budget": 4,
+      "high": 4,
+      "low": 0,
+      "aggregation": "mean_minus_half_sd",
+      "role": "robust"
+    },
+    {
+      "id": "H4L0_geomean",
+      "budget": 4,
+      "high": 4,
+      "low": 0,
+      "aggregation": "geomean",
+      "role": "robust"
+    },
+    {
+      "id": "H8L0_median",
+      "budget": 8,
+      "high": 8,
+      "low": 0,
+      "aggregation": "median",
+      "role": "robust"
+    },
+    {
+      "id": "H8L0_trim1",
+      "budget": 8,
+      "high": 8,
+      "low": 0,
+      "aggregation": "trim1",
+      "role": "robust"
+    },
+    {
+      "id": "H8L0_mean_minus_half_sd",
+      "budget": 8,
+      "high": 8,
+      "low": 0,
+      "aggregation": "mean_minus_half_sd",
+      "role": "robust"
+    },
+    {
+      "id": "H8L0_geomean",
+      "budget": 8,
+      "high": 8,
+      "low": 0,
+      "aggregation": "geomean",
+      "role": "robust"
+    }
+  ],
+  "bootstrap": {
+    "blocks": 10000,
+    "crossed": 2000,
+    "seed": 20261226
+  },
+  "budget_hours": 12,
+  "max_gib": 65,
+  "min_free_gib": 20
+}
